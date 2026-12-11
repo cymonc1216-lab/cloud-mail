@@ -20,8 +20,50 @@ import {oauth} from "../entity/oauth";
 import oauthService from "./oauth-service";
 import settingService from './setting-service';
 import starService from './star-service';
+import userContext from '../security/user-context';
+
+const PRIVILEGED_PERM_KEYS = new Set([
+	'role:add',
+	'role:set',
+	'role:delete',
+	'setting:set',
+	'user:set-type',
+	'user:add',
+	'all-email:query',
+	'all-email:delete'
+]);
 
 const userService = {
+
+	async assertManageableUsers(c, targetUserIds, operatorUserId) {
+		if (userContext.isSuperAdmin(c)) {
+			return;
+		}
+		const ids = [...new Set(targetUserIds.map(Number).filter(Boolean))];
+		if (ids.length === 0) {
+			throw new BizError(t('unauthorized'), 403);
+		}
+		const rows = await orm(c).select({ userId: user.userId, createUserId: user.createUserId })
+			.from(user)
+			.where(inArray(user.userId, ids))
+			.all();
+		if (rows.length !== ids.length || rows.some(row => row.createUserId !== operatorUserId)) {
+			throw new BizError(t('unauthorized'), 403);
+		}
+	},
+
+	async assertAssignableRole(c, roleId) {
+		if (userContext.isSuperAdmin(c)) {
+			return;
+		}
+		if (!roleId || Number(roleId) === 0) {
+			throw new BizError(t('unauthorized'), 403);
+		}
+		const permKeys = await permService.rolePermKeys(c, Number(roleId));
+		if (permKeys.some(key => PRIVILEGED_PERM_KEYS.has(key))) {
+			throw new BizError(t('unauthorized'), 403);
+		}
+	},
 
 	async loginUserInfo(c, userId) {
 
@@ -107,16 +149,19 @@ const userService = {
 		await c.env.kv.delete(kvConst.AUTH_INFO + userId)
 	},
 
-	async physicsDelete(c, params) {
+	async physicsDelete(c, params, operatorUserId) {
 		let { userIds } = params;
 		userIds = userIds.split(',').map(Number);
+		if (operatorUserId !== undefined) {
+			await this.assertManageableUsers(c, userIds, operatorUserId);
+		}
 		await starService.removeByUserIds(c, userIds);
 		await accountService.physicsDeleteByUserIds(c, userIds);
 		await oauthService.deleteByUserIds(c, userIds);
 		await orm(c).delete(user).where(inArray(user.userId, userIds)).run();
 	},
 
-	async list(c, params) {
+	async list(c, params, operatorUserId) {
 
 		let { num, size, email, timeSort, status } = params;
 
@@ -140,6 +185,10 @@ const userService = {
 		num = (num - 1) * size;
 
 		const conditions = [];
+
+		if (operatorUserId !== undefined && !userContext.isSuperAdmin(c)) {
+			conditions.push(eq(user.createUserId, operatorUserId));
+		}
 
 		if (status > -1) {
 			conditions.push(eq(user.status, status));
@@ -265,16 +314,22 @@ const userService = {
 			.run();
 	},
 
-	async setPwd(c, params) {
+	async setPwd(c, params, operatorUserId) {
 
 		const { password, userId } = params;
+		if (operatorUserId !== undefined) {
+			await this.assertManageableUsers(c, [userId], operatorUserId);
+		}
 		await this.resetPassword(c, { password }, userId);
 		await c.env.kv.delete(KvConst.AUTH_INFO + userId);
 	},
 
-	async setStatus(c, params) {
+	async setStatus(c, params, operatorUserId) {
 
 		const { status, userId } = params;
+		if (operatorUserId !== undefined) {
+			await this.assertManageableUsers(c, [userId], operatorUserId);
+		}
 
 		await orm(c)
 			.update(user)
@@ -287,9 +342,13 @@ const userService = {
 		}
 	},
 
-	async setType(c, params) {
+	async setType(c, params, operatorUserId) {
 
 		const { type, userId } = params;
+		if (operatorUserId !== undefined) {
+			await this.assertManageableUsers(c, [userId], operatorUserId);
+			await this.assertAssignableRole(c, type);
+		}
 
 		const roleRow = await roleService.selectById(c, type);
 
@@ -321,12 +380,19 @@ const userService = {
 			.run();
 	},
 
-	async add(c, params) {
+	async add(c, params, operatorUserId) {
 
 		let { email, type, password } = params;
 
 		if (!c.env.domain.includes(emailUtils.getDomain(email))) {
 			throw new BizError(t('notEmailDomain'));
+		}
+
+		if (operatorUserId !== undefined && !userContext.isSuperAdmin(c)) {
+			const operatorRole = await roleService.selectByUserId(c, operatorUserId);
+			if (operatorRole && !roleService.hasAvailDomainPerm(operatorRole.availDomain, email)) {
+				throw new BizError(t('noDomainPermAdd'), 403);
+			}
 		}
 
 		if (password.length < 6) {
@@ -355,9 +421,13 @@ const userService = {
 			throw new BizError(t('roleNotExist'));
 		}
 
+		if (operatorUserId !== undefined) {
+			await this.assertAssignableRole(c, type);
+		}
+
 		const { salt, hash } = await saltHashUtils.hashPassword(password);
 
-		const userId = await userService.insert(c, { email, password: hash, salt, type });
+		const userId = await userService.insert(c, { email, password: hash, salt, type, createUserId: operatorUserId || 0 });
 
 		await userService.updateUserInfo(c, userId, true);
 
@@ -374,12 +444,18 @@ const userService = {
 		await orm(c).update(user).set({ sendCount: 0 }).where(inArray(user.type, roleIds)).run();
 	},
 
-	async resetSendCount(c, params) {
+	async resetSendCount(c, params, operatorUserId) {
+		if (operatorUserId !== undefined) {
+			await this.assertManageableUsers(c, [params.userId], operatorUserId);
+		}
 		await orm(c).update(user).set({ sendCount: 0 }).where(eq(user.userId, params.userId)).run();
 	},
 
-	async restore(c, params) {
+	async restore(c, params, operatorUserId) {
 		const { userId, type } = params
+		if (operatorUserId !== undefined) {
+			await this.assertManageableUsers(c, [userId], operatorUserId);
+		}
 		await orm(c)
 			.update(user)
 			.set({ isDel: isDel.NORMAL })

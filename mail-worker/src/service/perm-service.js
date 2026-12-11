@@ -31,6 +31,14 @@ const permService = {
 			.where(and(eq(user.userId,userId),eq(perm.type,permConst.type.BUTTON)))
 			.all();
 		return userPerms.map(perm => perm.permKey);
+	},
+
+	async rolePermKeys(c, roleId) {
+		const rows = await orm(c).select({ permKey: perm.permKey }).from(rolePerm)
+			.leftJoin(perm, eq(rolePerm.permId, perm.permId))
+			.where(and(eq(rolePerm.roleId, roleId), eq(perm.type, permConst.type.BUTTON)))
+			.all();
+		return rows.map(row => row.permKey).filter(Boolean);
 	}
 }
 

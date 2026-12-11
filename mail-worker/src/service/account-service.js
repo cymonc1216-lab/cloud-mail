@@ -12,6 +12,8 @@ import turnstileService from './turnstile-service';
 import roleService from './role-service';
 import { t } from '../i18n/i18n';
 import verifyRecordService from './verify-record-service';
+import permService from './perm-service';
+import userContext from '../security/user-context';
 
 const accountService = {
 
@@ -23,7 +25,10 @@ const accountService = {
 
 
 		if (!(addEmail === settingConst.addEmail.OPEN && manyEmail === settingConst.manyEmail.OPEN)) {
-			throw new BizError(t('addAccountDisabled'));
+			const permKeys = userContext.isSuperAdmin(c) ? ['*'] : await permService.userPermKeys(c, userId);
+			if (!permKeys.includes('*') && !permKeys.includes('user:add')) {
+				throw new BizError(t('addAccountDisabled'));
+			}
 		}
 
 
@@ -231,11 +236,15 @@ const accountService = {
 		await orm(c).update(account).set({name}).where(and(eq(account.userId, userId),eq(account.accountId, accountId))).run();
 	},
 
-	async allAccount(c, params) {
+	async allAccount(c, params, operatorUserId) {
 
 		let { userId, num, size } = params
 
 		userId = Number(userId)
+
+		if (operatorUserId !== undefined) {
+			await userService.assertManageableUsers(c, [userId], operatorUserId);
+		}
 
 		num = Number(num)
 		size = Number(size)
@@ -254,8 +263,15 @@ const accountService = {
 		return { list, total }
 	},
 
-	async physicsDelete(c, params) {
+	async physicsDelete(c, params, operatorUserId) {
 		const { accountId } = params
+		if (operatorUserId !== undefined && !userContext.isSuperAdmin(c)) {
+			const accountRow = await orm(c).select({ userId: account.userId }).from(account).where(eq(account.accountId, Number(accountId))).get();
+			if (!accountRow) {
+				throw new BizError(t('unauthorized'), 403);
+			}
+			await userService.assertManageableUsers(c, [accountRow.userId], operatorUserId);
+		}
 		await emailService.physicsDeleteByAccountId(c, accountId)
 		await orm(c).delete(account).where(eq(account.accountId, accountId)).run();
 	},

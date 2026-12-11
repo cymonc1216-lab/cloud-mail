@@ -25,6 +25,7 @@ import { att } from '../entity/att';
 import telegramService from './telegram-service';
 import webhookService from './webhook-service';
 import forwardMime from '../utils/forward-mime';
+import userContext from '../security/user-context';
 
 const emailService = {
 
@@ -256,8 +257,12 @@ const emailService = {
 		return conditions;
 	},
 
-	allEmailListFilters({ emailId, name, subject, accountEmail, userEmail, type, timeSort, withCursor = true }) {
+	allEmailListFilters({ emailId, name, subject, accountEmail, userEmail, type, timeSort, operatorUserId, isSuperAdmin = true, withCursor = true }) {
 		const conditions = [];
+
+		if (!isSuperAdmin && operatorUserId !== undefined) {
+			conditions.push(or(eq(email.userId, operatorUserId), eq(user.createUserId, operatorUserId)));
+		}
 
 		if (type === 'send') {
 			conditions.push(eq(email.type, emailConst.type.SEND));
@@ -1095,9 +1100,22 @@ const emailService = {
 		return list;
 	},
 
-	async physicsDelete(c, params) {
+	async physicsDelete(c, params, operatorUserId) {
 		let { emailIds } = params;
-		emailIds = emailIds.split(',').map(Number);
+		emailIds = emailIds.split(',').map(Number).filter(Boolean);
+		if (emailIds.length === 0) {
+			return;
+		}
+		if (operatorUserId !== undefined && !userContext.isSuperAdmin(c)) {
+			const rows = await orm(c).select({ emailId: email.emailId, userId: email.userId, createUserId: user.createUserId })
+				.from(email)
+				.leftJoin(user, eq(email.userId, user.userId))
+				.where(inArray(email.emailId, emailIds))
+				.all();
+			if (rows.length !== emailIds.length || rows.some(r => r.userId !== operatorUserId && r.createUserId !== operatorUserId)) {
+				throw new BizError(t('unauthorized'), 403);
+			}
+		}
 		await attService.removeByEmailIds(c, emailIds);
 		await starService.removeByEmailIds(c, emailIds);
 		await orm(c).delete(email).where(inArray(email.emailId, emailIds)).run();
@@ -1133,9 +1151,10 @@ const emailService = {
 		return result;
 	},
 
-	async allList(c, params) {
+	async allList(c, params, operatorUserId) {
 
 		let { emailId, size, name, subject, accountEmail, userEmail, type, timeSort, full } = params;
+		const isSuperAdmin = operatorUserId === undefined ? true : userContext.isSuperAdmin(c);
 
 		size = Number(size);
 		emailId = Number(emailId) || 0;
@@ -1160,8 +1179,8 @@ const emailService = {
 
 		full = full === 1;
 
-		const filters = this.allEmailListFilters({ emailId, name, subject, accountEmail, userEmail, type, timeSort });
-		const countFilters = this.allEmailListFilters({ emailId, name, subject, accountEmail, userEmail, type, timeSort, withCursor: false });
+		const filters = this.allEmailListFilters({ emailId, name, subject, accountEmail, userEmail, type, timeSort, operatorUserId, isSuperAdmin });
+		const countFilters = this.allEmailListFilters({ emailId, name, subject, accountEmail, userEmail, type, timeSort, operatorUserId, isSuperAdmin, withCursor: false });
 		const columns = full ? emailListColumns : emailBriefColumns;
 
 		const query = orm(c).select({ ...columns, userEmail: user.email })
@@ -1169,8 +1188,8 @@ const emailService = {
 			.leftJoin(user, eq(email.userId, user.userId))
 			.where(and(...filters));
 
-		// count 不搜用户时无需 join user
-		const queryCount = userEmail
+		// count 不搜用户且超管全量查询时无需 join user
+		const queryCount = (userEmail || !isSuperAdmin)
 			? orm(c).select({ total: count() })
 				.from(email)
 				.leftJoin(user, eq(email.userId, user.userId))
@@ -1187,13 +1206,25 @@ const emailService = {
 
 		const listQuery = query.limit(size).all();
 		const totalQuery = queryCount.get();
-		const latestEmailQuery = orm(c).select({
-			emailId: email.emailId,
-			accountId: email.accountId,
-			userId: email.userId,
-		}).from(email)
-			.where(eq(email.type, emailConst.type.RECEIVE))
-			.orderBy(desc(email.emailId)).limit(1).get();
+		const latestEmailQuery = isSuperAdmin
+			? orm(c).select({
+				emailId: email.emailId,
+				accountId: email.accountId,
+				userId: email.userId,
+			}).from(email)
+				.where(eq(email.type, emailConst.type.RECEIVE))
+				.orderBy(desc(email.emailId)).limit(1).get()
+			: orm(c).select({
+				emailId: email.emailId,
+				accountId: email.accountId,
+				userId: email.userId,
+			}).from(email)
+				.leftJoin(user, eq(email.userId, user.userId))
+				.where(and(
+					eq(email.type, emailConst.type.RECEIVE),
+					or(eq(email.userId, operatorUserId), eq(user.createUserId, operatorUserId))
+				))
+				.orderBy(desc(email.emailId)).limit(1).get();
 
 		let [list, totalRow, latestEmail] = await Promise.all([listQuery, totalQuery, latestEmailQuery]);
 
@@ -1214,16 +1245,18 @@ const emailService = {
 		return { list: list, total: totalRow.total, latestEmail };
 	},
 
-	async allEmailLatest(c, params) {
+	async allEmailLatest(c, params, operatorUserId) {
 
 		const { emailId } = params;
+		const isSuperAdmin = operatorUserId === undefined ? true : userContext.isSuperAdmin(c);
 
 		let list = await orm(c).select({ ...emailListColumns, userEmail: user.email }).from(email)
 			.leftJoin(user, eq(email.userId, user.userId))
 			.where(
 				and(
 					gt(email.emailId, emailId),
-					eq(email.type, emailConst.type.RECEIVE)
+					eq(email.type, emailConst.type.RECEIVE),
+					isSuperAdmin ? undefined : or(eq(email.userId, operatorUserId), eq(user.createUserId, operatorUserId))
 				))
 			.orderBy(desc(email.emailId))
 			.limit(20);
@@ -1328,8 +1361,9 @@ const emailService = {
 		}
 	},
 
-	async batchDelete(c, params) {
+	async batchDelete(c, params, operatorUserId) {
 		let { sendName, sendEmail, toEmail, subject, startTime, endTime, type  } = params
+		const isSuperAdmin = operatorUserId === undefined ? true : userContext.isSuperAdmin(c);
 
 		let right = type === 'left' || type === 'include'
 		let left = type === 'include'
@@ -1359,6 +1393,13 @@ const emailService = {
 
 		if (conditions.length === 0) {
 			return;
+		}
+
+		if (!isSuperAdmin && operatorUserId !== undefined) {
+			conditions.push(or(
+				eq(email.userId, operatorUserId),
+				sql`${email.userId} IN (SELECT user_id FROM user WHERE create_user_id = ${operatorUserId})`
+			));
 		}
 
 		const emailIdsRow = await orm(c).select({emailId: email.emailId}).from(email).where(conditions.length > 1 ? and(...conditions) : conditions[0]).all();

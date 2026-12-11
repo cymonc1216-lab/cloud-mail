@@ -33,8 +33,66 @@ const dbInit = {
 		await this.v3_2DB(c);
 		await this.v3_3DB(c);
 		await this.v3_4DB(c);
+		await this.v3_5DB(c);
 		await settingService.refresh(c);
 		return c.text('success');
+	},
+
+	async v3_5DB(c) {
+		try {
+			await c.env.db.batch([
+				c.env.db.prepare(`ALTER TABLE user ADD COLUMN create_user_id INTEGER NOT NULL DEFAULT 0;`),
+				c.env.db.prepare(`CREATE INDEX IF NOT EXISTS idx_user_create_user_id ON user(create_user_id)`)
+			]);
+		} catch (e) {
+			console.warn(`跳过字段：${e.message}`);
+		}
+
+		try {
+			const existRole = await c.env.db.prepare(`SELECT role_id FROM role WHERE key = 'sub-admin' LIMIT 1`).first();
+			if (!existRole) {
+				const inserted = await c.env.db.prepare(`
+					INSERT INTO role (
+						name, key, description, ban_email, ban_email_type, avail_domain, sort, is_default, user_id, send_count, send_type, account_count
+					) VALUES (
+						'次级管理员', 'sub-admin', '可创建用户与邮箱，仅查看自己及所创建用户的邮件', '', 0, '', 1, 0, 0, NULL, 'count', 0
+					) RETURNING role_id
+				`).first();
+
+				if (inserted?.role_id) {
+					const subAdminPermKeys = [
+						'email:send',
+						'email:delete',
+						'my:delete',
+						'account:query',
+						'account:add',
+						'account:delete',
+						'user:query',
+						'user:add',
+						'user:set-pwd',
+						'user:set-status',
+						'user:delete',
+						'user:reset-send',
+						'all-email:query',
+						'all-email:delete'
+					];
+					const placeholders = subAdminPermKeys.map(() => '?').join(',');
+					const { results: perms } = await c.env.db
+						.prepare(`SELECT perm_id FROM perm WHERE perm_key IN (${placeholders})`)
+						.bind(...subAdminPermKeys)
+						.all();
+
+					if (perms?.length) {
+						const stmts = perms.map(p =>
+							c.env.db.prepare(`INSERT INTO role_perm (role_id, perm_id) VALUES (?, ?)`).bind(inserted.role_id, p.perm_id)
+						);
+						await c.env.db.batch(stmts);
+					}
+				}
+			}
+		} catch (e) {
+			console.warn(`跳过次级管理员初始化：${e.message}`);
+		}
 	},
 
 	async v3_4DB(c) {

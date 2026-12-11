@@ -10,6 +10,10 @@ const userContext = {
 		return c.get('user');
 	},
 
+	isSuperAdmin(c) {
+		return this.getUser(c)?.email === c.env.admin;
+	},
+
 	async getToken(c) {
 		const jwt = c.req.header(constant.TOKEN_HEADER);
 		const result = await JwtUtils.verifyToken(c,jwt);
